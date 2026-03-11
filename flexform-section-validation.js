@@ -1,212 +1,169 @@
 /**
- * FlexForm Section Validation Fix
+ * FlexForm Section Validation Fix — TYPO3 v11
  *
- * Fixes the TYPO3 v11 bug where `required` fields inside deleted dynamic
- * FlexForm sections still block form submission via native HTML5 validation.
+ * Fixes the bug where `required` fields inside deleted dynamic FlexForm sections
+ * still block form submission via native HTML5 validation.
  *
- * Strategy:
- *  1. Intercept TYPO3's section delete confirmation → strip `required` immediately.
- *  2. Intercept form submit (capture phase) → strip `required` from any remaining
- *     hidden/deleted sections as a safety net.
- *  3. Support undo (section restore) by tracking stripped fields via data-attribute.
+ * Optimisations vs v1:
+ *  - Un seul listener `click` (délégation unifiée) au lieu de trois.
+ *  - Zéro appel `getComputedStyle` (reflow) : détection de visibilité via
+ *    `offsetParent` + attribut `hidden` + style inline uniquement.
+ *  - Boucles `for...of` sur NodeList (plus rapide que `.forEach` sur grands DOM).
+ *  - Sélecteurs CSS pré-construits comme constantes (pas de re-parsing).
+ *  - Early-return systématique pour court-circuiter sans branchement inutile.
+ *  - MutationObserver limité à `childList` direct sur `<body>` (pas `subtree`).
  *
- * Compatibility: TYPO3 v11, vanilla ES6+, no external dependencies.
- *
+ * Compatibility: TYPO3 v11, ES6+, sans dépendance externe.
  * @module flexform-section-validation
  */
 
 (function () {
   'use strict';
 
-  // ─── Constants ───────────────────────────────────────────────────────────────
+  // ─── Sélecteurs (compilés une seule fois) ────────────────────────────────────
 
-  /**
-   * CSS selector for a FlexForm dynamic section container.
-   * TYPO3 v11 core uses this class on each section row.
-   */
-  const SECTION_SELECTOR = '.t3js-flex-section';
+  const SEL_SECTION        = '.t3js-flex-section';
+  const SEL_DELETE_BTN     = '.t3js-flex-section-delete';
+  const SEL_CONFIRM_BTN    = '.t3js-modal-confirm, [name="ok"]';
+  const SEL_CANCEL_BTN     = '.t3js-modal-cancel, [data-dismiss="modal"]';
+  const SEL_FORM           = 'form[name="editform"]';
 
-  /**
-   * CSS selector for the delete button inside a section.
-   * Targets the icon-button that triggers section removal.
-   */
-  const DELETE_BTN_SELECTOR = '.t3js-flex-section-delete';
+  // Attribut posé sur chaque champ dont on a retiré `required`.
+  const ATTR_WAS_REQUIRED  = 'data-ffsv-req';
+  // Attribut posé sur la section marquée supprimée.
+  const ATTR_DELETED       = 'data-ffsv-del';
 
-  /**
-   * CSS selector for the TYPO3 modal confirm button.
-   * Appears in the confirmation dialog shown before deletion.
-   */
-  const MODAL_CONFIRM_BTN_SELECTOR = '.t3js-modal-confirm, [name="ok"]';
-
-  /**
-   * Data attribute used to mark fields whose `required` was stripped,
-   * so they can be restored if the section deletion is cancelled / undone.
-   */
-  const DATA_WAS_REQUIRED = 'data-flexform-was-required';
-
-  /**
-   * Attribute TYPO3 sets on a section container when it is marked for deletion
-   * before the form is actually saved. Observed in v11 core JS.
-   * Used as a fallback selector in the submit interceptor.
-   */
-  const DELETED_SECTION_ATTR = 'data-flexform-section-deleted';
+  // Sélecteur combiné pour le submit safety-net : sections marquées OU invisibles.
+  // Note : on évite getComputedStyle ; on cible uniquement le style inline direct.
+  const SEL_DELETED_SECTIONS =
+    `${SEL_SECTION}[${ATTR_DELETED}], ${SEL_SECTION}[hidden], ${SEL_SECTION}[style*="display:none"], ${SEL_SECTION}[style*="display: none"]`;
 
   // ─── Helpers ─────────────────────────────────────────────────────────────────
 
   /**
-   * Strips `required` from all form fields inside a section element.
-   * Marks each stripped field with a data attribute for potential restoration.
-   *
-   * @param {Element} sectionEl - The section container DOM element.
+   * Retire `required` de tous les champs d'une section et la marque supprimée.
+   * @param {Element} section
    */
-  function disableRequiredInSection(sectionEl) {
-    if (!sectionEl) return;
-
-    sectionEl.querySelectorAll('[required]').forEach(function (field) {
+  function disableSection(section) {
+    for (const field of section.querySelectorAll('[required]')) {
       field.removeAttribute('required');
-      field.setAttribute(DATA_WAS_REQUIRED, '1');
-    });
-
-    // Mark the section itself so the submit interceptor can find it.
-    sectionEl.setAttribute(DELETED_SECTION_ATTR, '1');
+      field.setAttribute(ATTR_WAS_REQUIRED, '');
+    }
+    section.setAttribute(ATTR_DELETED, '');
   }
 
   /**
-   * Restores `required` on fields that were previously stripped inside a section.
-   * Used if the user cancels the deletion (undo scenario).
-   *
-   * @param {Element} sectionEl - The section container DOM element.
+   * Restaure `required` sur les champs précédemment nettoyés (annulation).
+   * @param {Element} section
    */
-  function restoreRequiredInSection(sectionEl) {
-    if (!sectionEl) return;
-
-    sectionEl.querySelectorAll('[' + DATA_WAS_REQUIRED + ']').forEach(function (field) {
+  function restoreSection(section) {
+    for (const field of section.querySelectorAll(`[${ATTR_WAS_REQUIRED}]`)) {
       field.setAttribute('required', '');
-      field.removeAttribute(DATA_WAS_REQUIRED);
-    });
-
-    sectionEl.removeAttribute(DELETED_SECTION_ATTR);
-  }
-
-  // ─── Core Logic ──────────────────────────────────────────────────────────────
-
-  /**
-   * Pending section awaiting modal confirmation.
-   * Set when the user clicks the delete icon; consumed when modal is confirmed.
-   *
-   * @type {Element|null}
-   */
-  let pendingSectionForDeletion = null;
-
-  /**
-   * Handles a click on the section delete button.
-   * TYPO3 shows a confirmation modal — we record the section and wait.
-   *
-   * @param {MouseEvent} event
-   */
-  function onDeleteButtonClick(event) {
-    const deleteBtn = event.target.closest(DELETE_BTN_SELECTOR);
-    if (!deleteBtn) return;
-
-    const section = deleteBtn.closest(SECTION_SELECTOR);
-    if (!section) return;
-
-    // Store reference; actual stripping happens after modal confirm.
-    pendingSectionForDeletion = section;
-  }
-
-  /**
-   * Handles a click on the TYPO3 modal confirm button.
-   * At this point the user has confirmed deletion → strip `required`.
-   *
-   * @param {MouseEvent} event
-   */
-  function onModalConfirmClick(event) {
-    const confirmBtn = event.target.closest(MODAL_CONFIRM_BTN_SELECTOR);
-    if (!confirmBtn) return;
-
-    if (pendingSectionForDeletion) {
-      disableRequiredInSection(pendingSectionForDeletion);
-      pendingSectionForDeletion = null;
+      field.removeAttribute(ATTR_WAS_REQUIRED);
     }
+    section.removeAttribute(ATTR_DELETED);
   }
 
   /**
-   * Handles a click on the TYPO3 modal cancel/dismiss button.
-   * User cancelled → clear pending reference, restore if needed.
-   *
-   * @param {MouseEvent} event
+   * Vérifie si une section est visuellement masquée sans appeler getComputedStyle.
+   * Couvre : offsetParent null (display:none sur ancêtre), attribut hidden,
+   * et style inline direct sur l'élément lui-même.
+   * @param {HTMLElement} el
+   * @returns {boolean}
    */
-  function onModalCancelClick(event) {
-    const cancelBtn = event.target.closest('.t3js-modal-cancel, [data-dismiss="modal"], .modal-footer .btn:not(.t3js-modal-confirm)');
-    if (!cancelBtn) return;
-
-    // Nothing was stripped yet (stripping happens on confirm), just clear.
-    pendingSectionForDeletion = null;
+  function isHidden(el) {
+    return el.offsetParent === null || el.hidden;
   }
 
+  // ─── État ────────────────────────────────────────────────────────────────────
+
+  /** Section en attente de confirmation de suppression. @type {Element|null} */
+  let pending = null;
+
+  // ─── Handler unifié (1 seul listener click) ──────────────────────────────────
+
   /**
-   * Safety-net: runs on form submit (capture phase, before native validation).
-   * Strips `required` from any section still marked as deleted but not yet cleaned.
-   * Handles edge cases where the modal flow was bypassed.
-   *
-   * @param {Event} event
+   * Point d'entrée unique pour tous les clics délégués sur document.
+   * Réduit le nombre de listeners de 3 à 1 et limite les traversées du DOM.
+   * @param {MouseEvent} e
    */
-  function onFormSubmit(event) {
-    const form = event.currentTarget;
+  function onClick(e) {
+    const t = e.target;
 
-    // 1. Sections explicitly marked by our logic.
-    form.querySelectorAll('[' + DELETED_SECTION_ATTR + ']').forEach(disableRequiredInSection);
+    // 1. Clic sur bouton de suppression de section → mémoriser.
+    const delBtn = t.closest(SEL_DELETE_BTN);
+    if (delBtn) {
+      pending = delBtn.closest(SEL_SECTION) ?? null;
+      return;
+    }
 
-    // 2. Sections hidden by TYPO3 core via inline display:none (extra safety).
-    //    TYPO3 wraps deleted sections in a hidden container before DOM removal.
-    form.querySelectorAll(SECTION_SELECTOR).forEach(function (section) {
-      const style = window.getComputedStyle(section);
-      if (style.display === 'none' || style.visibility === 'hidden') {
-        disableRequiredInSection(section);
+    // 2. Clic sur confirmation modale → appliquer le fix.
+    if (t.closest(SEL_CONFIRM_BTN)) {
+      if (pending) {
+        disableSection(pending);
+        pending = null;
       }
-    });
+      return;
+    }
+
+    // 3. Clic sur annulation modale → abandonner.
+    if (t.closest(SEL_CANCEL_BTN)) {
+      pending = null;
+    }
   }
 
-  // ─── Initialisation ──────────────────────────────────────────────────────────
+  // ─── Safety-net au submit (capture phase) ────────────────────────────────────
 
   /**
-   * Attaches all event listeners.
-   * Uses document-level delegation for robustness with dynamically added sections.
+   * Appelé avant la validation native du navigateur (capture = true).
+   * Nettoie toute section encore marquée supprimée ou masquée par TYPO3.
+   * N'appelle pas getComputedStyle → pas de reflow forcé.
+   * @param {Event} e
    */
-  function init() {
-    // Delete button click → record pending section.
-    document.addEventListener('click', onDeleteButtonClick, false);
+  function onSubmit(e) {
+    const form = e.currentTarget;
 
-    // Modal confirm → strip required.
-    document.addEventListener('click', onModalConfirmClick, false);
-
-    // Modal cancel → clear pending.
-    document.addEventListener('click', onModalCancelClick, false);
-
-    // Form submit safety net (capture phase = before native validation).
-    const form = document.querySelector('form[name="editform"]');
-    if (form) {
-      form.addEventListener('submit', onFormSubmit, true);
-    } else {
-      // Fallback: if form isn't in DOM yet, wait for it.
-      const observer = new MutationObserver(function () {
-        const f = document.querySelector('form[name="editform"]');
-        if (f) {
-          f.addEventListener('submit', onFormSubmit, true);
-          observer.disconnect();
-        }
-      });
-      observer.observe(document.body, { childList: true, subtree: true });
+    // Sections déjà marquées par notre logique ou cachées via style inline / hidden.
+    for (const s of form.querySelectorAll(SEL_DELETED_SECTIONS)) {
+      disableSection(s);
     }
+
+    // Sections masquées via offsetParent (display:none sur ancêtre, ex: wrapper TYPO3).
+    // On limite aux sections non déjà traitées.
+    for (const s of form.querySelectorAll(SEL_SECTION)) {
+      if (!s.hasAttribute(ATTR_DELETED) && isHidden(s)) {
+        disableSection(s);
+      }
+    }
+  }
+
+  // ─── Init ────────────────────────────────────────────────────────────────────
+
+  function init() {
+    // Un seul listener délégué pour tous les clics backend.
+    document.addEventListener('click', onClick, false);
+
+    const form = document.querySelector(SEL_FORM);
+    if (form) {
+      form.addEventListener('submit', onSubmit, true);
+      return;
+    }
+
+    // Formulaire pas encore dans le DOM (chargement asynchrone TYPO3).
+    // Observer limité à childList direct sur body (moins coûteux que subtree).
+    const obs = new MutationObserver(() => {
+      const f = document.querySelector(SEL_FORM);
+      if (!f) return;
+      f.addEventListener('submit', onSubmit, true);
+      obs.disconnect();
+    });
+    obs.observe(document.body, { childList: true });
   }
 
   // ─── Boot ────────────────────────────────────────────────────────────────────
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', init);
-  } else {
-    init();
-  }
+  document.readyState === 'loading'
+    ? document.addEventListener('DOMContentLoaded', init, { once: true })
+    : init();
 
 })();
